@@ -26,7 +26,7 @@ testing = ["ruststream-sea-file/testing"]
 [dev-dependencies]
 # The code-cost benchmarks: callgrind and DHAT. `just bench-code` installs the runner of the
 # release the lock file pins.
-gungraun = "=0.20.0"
+gungraun = "=0.20.1"
 ruststream-sea-file.workspace = true
 ruststream = { workspace = true, features = ["macros", "json"] }
 futures.workspace = true
