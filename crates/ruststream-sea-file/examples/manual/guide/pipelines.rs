@@ -101,6 +101,7 @@ impl MessageHeaders for Receipt {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::iter;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::time::Duration;
@@ -145,21 +146,41 @@ mod tests {
 
     /// The stage binary the current build made beside this test, found the way the crate's
     /// pipeline suite finds its own: the newest plain build in the first `examples` directory
-    /// above the test binary that holds one.
+    /// above the test binary that holds one, else in the target directory.
     fn stage_binary() -> PathBuf {
         let name = "manual_guide_pipelines";
         let exe = std::env::current_exe().expect("the test binary has a path");
         exe.ancestors()
             .skip(1)
             .map(|ancestor| ancestor.join("examples"))
+            .chain(iter::once_with(uplifted_examples).flatten())
             .find_map(|dir| example_in(&dir, name))
             .unwrap_or_else(|| {
                 panic!(
                     "the `{name}` example must be built beside the tests, in an `examples` \
-                     directory above {}",
+                     directory above {} or in the target directory",
                     exe.display(),
                 )
             })
+    }
+
+    /// The directory cargo copies this profile's examples to. A build directory set apart from the
+    /// target directory keeps the test binaries outside it, so no ancestor of the test binary leads
+    /// there; `cargo metadata` names it wherever the configuration puts it.
+    fn uplifted_examples() -> Option<PathBuf> {
+        let output = std::process::Command::new(env!("CARGO"))
+            .args(["metadata", "--format-version", "1", "--no-deps"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+            .ok()?;
+        let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+        let target = metadata.get("target_directory")?.as_str()?;
+        let profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        };
+        Some(Path::new(target).join(profile).join("examples"))
     }
 
     /// The newest build of the `name` example in one `examples` directory, under its plain name

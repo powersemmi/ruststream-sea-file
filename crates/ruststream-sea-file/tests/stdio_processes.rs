@@ -13,6 +13,7 @@
 //! subscription or a publish does - so it sits beside the child-process tests without disturbing
 //! them.
 
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -36,10 +37,12 @@ struct Job {
 /// The example binary the current build made beside this test.
 ///
 /// The profile's `examples` directory is an ancestor of the test binary in both the `deps` layout
-/// and the build-dir layout, where the test binary sits under `build/<package>/<hash>/out`. In it
-/// an example has its plain name when the artifact and build directories are the same, and a
-/// content hash when they are split. Each ancestor's `examples` directory is searched in turn,
-/// and in the first that holds the example every spelling is a candidate, the newest one being
+/// and the build-dir layout, where the test binary sits under `build/<package>/<hash>/out`, as
+/// long as the build directory is the target directory. A build directory configured apart from
+/// it keeps the test binary outside, and the target directory's `examples` is searched last. An
+/// example has its plain name there and a content hash in a split build directory. Each
+/// directory is searched in turn, and in the first that holds the example every spelling is a
+/// candidate, the newest one being
 /// the build of this run: a build directory kept between runs (another toolchain, a cached
 /// target directory) also holds older builds of the example, which may not read what this test
 /// sends. A `cargo test --examples` run also builds each example as a test harness, which
@@ -49,14 +52,34 @@ fn example_binary(name: &str) -> PathBuf {
     exe.ancestors()
         .skip(1)
         .map(|ancestor| ancestor.join("examples"))
+        .chain(iter::once_with(uplifted_examples).flatten())
         .find_map(|dir| example_in(&dir, name))
         .unwrap_or_else(|| {
             panic!(
                 "the `{name}` example must be built beside the tests, in an `examples` directory \
-                 above {}",
+                 above {} or in the target directory",
                 exe.display(),
             )
         })
+}
+
+/// The directory cargo copies this profile's examples to. A build directory set apart from the
+/// target directory keeps the test binaries outside it, so no ancestor of the test binary leads
+/// there; `cargo metadata` names it wherever the configuration puts it.
+fn uplifted_examples() -> Option<PathBuf> {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .ok()?;
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let target = metadata.get("target_directory")?.as_str()?;
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    Some(Path::new(target).join(profile).join("examples"))
 }
 
 /// The newest build of the `name` example in one `examples` directory, under its plain name or a
