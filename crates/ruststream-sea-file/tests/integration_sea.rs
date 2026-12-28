@@ -305,10 +305,16 @@ fn the_in_process_transport_positions_the_way_a_stream_file_does() {
             .seek(past_the_end)
             .await
             .expect_err("the file refuses a position it has not reached");
-        let ended = tokio::time::timeout(RECV_TIMEOUT, filed.next())
+        file.publisher()
+            .publish(OutgoingMessage::new("orders", b"two".as_slice()), None)
             .await
-            .expect("the end arrives rather than hanging");
-        assert!(ended.is_none(), "got {ended:?}");
+            .expect("publish succeeds");
+        let next = tokio::time::timeout(RECV_TIMEOUT, filed.next())
+            .await
+            .expect("delivery arrives")
+            .expect("a refused seek leaves the subscription open")
+            .expect("delivery is ok");
+        assert_eq!(next.position(), FilePosition::sequence(2));
 
         let mut stubbed = pin!(from_transport.stream());
         let first = tokio::time::timeout(RECV_TIMEOUT, stubbed.next())
@@ -325,13 +331,13 @@ fn the_in_process_transport_positions_the_way_a_stream_file_does() {
             .seek(past_the_end)
             .await
             .expect_err("the in-process file refuses what the file refuses");
-        let ended = tokio::time::timeout(RECV_TIMEOUT, stubbed.next())
+        in_process.inject(OutgoingMessage::new("orders", b"two".as_slice()));
+        let next = tokio::time::timeout(RECV_TIMEOUT, stubbed.next())
             .await
-            .expect("the end arrives rather than hanging");
-        assert!(
-            ended.is_none(),
-            "the in-process file ends the subscription a refused seek left behind, got {ended:?}",
-        );
+            .expect("delivery arrives")
+            .expect("the in-process subscription stays open, as the file's does")
+            .expect("delivery is ok");
+        assert_eq!(next.position(), FilePosition::sequence(2));
 
         file.shutdown().await.expect("shutdown succeeds");
         in_process.shutdown().await.expect("shutdown succeeds");

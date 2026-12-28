@@ -1,18 +1,22 @@
 //! [`FileSubscriber`]: a stream of deliveries backed by a driver task that also serves
 //! repositioning.
 //!
-//! The client's `seek`/`rewind` need `&mut Consumer` and are explicitly not cancel-safe, so
-//! a driver task owns the consumer: seeks arrive as commands and run to completion outside
-//! any `select!`, while `next()` (which is cancel-safe) feeds the delivery channel.
+//! A driver task owns the reader: seeks arrive as commands, and `next()` feeds the delivery
+//! channel. A seek never moves the reader in use. Live subscriptions of a file share one reader
+//! inside the client, which the client can only reposition for all of them, and a refused seek
+//! leaves a reader unusable. So a seek opens a reader of its own at the target, which takes the
+//! old one's place once it got there. Opening one is not cancel-safe, so it runs to completion
+//! outside any `select!`.
 //!
 //! Batches sit on top of that channel rather than in the client, which reads one message at a
 //! time; see [`crate::batching`] for why, and for the deadline that closes a partial one.
 //!
-//! A replay reads the file itself rather than through the client's consumer; see [`Reader`] for
-//! why.
+//! A replay, and a subscription that was sought, read the file themselves rather than through the
+//! client's consumer; see [`Reader`] for why.
 
 use std::future::Future;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -23,15 +27,20 @@ use ruststream::{
     AckError, BatchStream, BatchSubscriber, BufferedSubscriber, HeaderMap, IncomingMessage,
     Positioned, Seekable, Seeker, Settle, Subscriber,
 };
-use sea_streamer_file::{FileConsumer, FileErr, MessageSource, SeekTarget, is_end_of_stream};
-use sea_streamer_types::{Consumer as _, ShardId, SharedMessage, StreamErr, StreamKey, Timestamp};
+use sea_streamer_file::{
+    FileConsumer, FileErr, FileId, FileSourceType, MessageSource, SeekTarget, StreamMode,
+    is_end_of_stream,
+};
+use sea_streamer_types::{
+    Consumer as _, SeqPos, ShardId, SharedMessage, StreamErr, StreamKey, Timestamp,
+};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::batching::BATCH_MAX_WAIT;
 use crate::envelope::{Envelope, Rs};
-use crate::error::{SeaFileError, box_err};
+use crate::error::{BoxError, SeaFileError, box_err};
 #[cfg(feature = "testing")]
 use crate::in_process::{FileQueue, LogSeeker};
 use crate::message::{FilePosition, SeaMessage};
@@ -118,10 +127,11 @@ impl<Env: Envelope> FileSubscriber<Env> {
     /// Starts the driver on `runtime`, the one the broker connected on, whichever runtime opens
     /// the subscription. `closed` answers whether that connection has shut down, which refuses
     /// every seek from then on. `envelope` opens every record the driver reads.
-    pub(crate) fn spawn(
+    pub(crate) fn spawn<Read: Source>(
         runtime: &Handle,
         stream: String,
-        reader: impl Source,
+        reader: Read,
+        opener: impl Open<Reader = Read>,
         closed: impl Fn() -> bool + Send + Sync + 'static,
         envelope: Env,
     ) -> Self {
@@ -129,7 +139,7 @@ impl<Env: Envelope> FileSubscriber<Env> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let epoch = Arc::new(AtomicU64::new(0));
         runtime.spawn(drive(
-            reader,
+            (reader, opener),
             out_tx,
             cmd_rx,
             Arc::clone(&epoch),
@@ -394,6 +404,11 @@ enum SeekBackend {
 /// [`Seekable::seeker`](ruststream::Seekable::seeker), and carried to handlers by the
 /// [`SeekHandle`](crate::SeekHandle) context key.
 ///
+/// A seek moves this subscription and no other one on the file. From then on it reads the file by
+/// itself, while the live subscriptions never sought share one reader. A refused seek, such as a
+/// sequence past the next one the file writes, returns an error and leaves the subscription where
+/// it was.
+///
 /// A seek through a handle that outlived the broker's shutdown returns an error.
 #[derive(Clone)]
 pub struct FileSeeker {
@@ -462,41 +477,141 @@ const SHARD: ShardId = ShardId::new(0);
 
 /// What a subscription's driver task reads the file through.
 pub(crate) enum Reader {
-    /// The client's consumer, which follows the live tail.
+    /// The client's consumer, which follows the live tail through a reader it shares between the
+    /// file's live subscriptions.
     Tail(FileConsumer),
-    /// The file read directly, from the beginning, one message at a time.
+    /// The file read directly, one message at a time, by this subscription alone: a replay, and a
+    /// subscription that was sought.
     ///
     /// The client's own replay reads ahead of its consumer and, at the end of a file with no
     /// end-of-stream mark, reports the end while that read-ahead is still undelivered, so the
     /// tail of the file never reaches the handler. Read here, nothing sits between the file and
     /// the delivery channel, and the end is reported after the last message was sent on.
-    Replay {
+    Own {
         source: Box<MessageSource>,
         key: StreamKey,
+        /// Whether it waits at the end of the file for what is appended next.
+        follows: bool,
     },
 }
 
-/// What the driver task reads a subscription through and repositions: the stream file's
-/// [`Reader`] in a service, a scripted log in this module's tests.
+/// What the driver task reads a subscription through: the stream file's [`Reader`] in a service,
+/// a scripted log in this module's tests.
 pub(crate) trait Source: Send + 'static {
-    /// The next message of the subscription's stream key.
+    /// The next message of the subscription's stream key. Not cancel-safe.
     fn next(&mut self) -> impl Future<Output = Result<SharedMessage, StreamErr<FileErr>>> + Send;
 
-    /// Moves the subscription; not cancel-safe, so it runs to completion on the driver task.
-    fn reposition(
-        &mut self,
-        target: SeekTarget,
-    ) -> impl Future<Output = Result<(), FileErr>> + Send;
-
-    /// Whether a seek can still move the reader once it reported the end of the stream.
+    /// Whether a seek can still move the subscription once this reader reported the end of the
+    /// stream.
     fn repositions_after_end(&self) -> bool;
+}
+
+/// Opens the reader a seek moves a subscription to.
+pub(crate) trait Open: Send + Sync + 'static {
+    type Reader: Source;
+
+    /// A reader whose next message is the one at `target`, or the one after it with `skip_one`.
+    /// Not cancel-safe.
+    fn open(
+        &self,
+        target: SeekTarget,
+        skip_one: bool,
+    ) -> impl Future<Output = Result<Self::Reader, BoxError>> + Send;
+}
+
+/// The stream key of a file a subscription reads, as its seeks open it again.
+pub(crate) struct Origin {
+    pub(crate) file: FileId,
+    pub(crate) key: StreamKey,
+    /// Whether the subscription is live rather than a replay.
+    pub(crate) follows: bool,
+}
+
+/// Puts `source` behind the last message the file held whole when it was `size` bytes long.
+///
+/// The client's own seek to the end does not do for a file that is being written: it refuses one
+/// whose last beacon stands before a message written in part, and it loses its place in one that
+/// grows while it reads. `source` must have been opened after `size` was taken, so that it can read
+/// that far, and must not follow the file yet, so that it reports the end instead of waiting there.
+async fn to_end(source: &mut MessageSource, size: u64) -> Result<(), FileErr> {
+    let top = size / u64::from(source.file_header().beacon_interval);
+    let mut back = 0;
+    // The last beacon may be written in part, or stand inside a message that is: one further back
+    // is tried, twice as far each time, so that a long message is not read over beacon by beacon.
+    let beacon = loop {
+        let beacon = top.saturating_sub(back);
+        match source.rewind(SeqPos::At(beacon)).await {
+            Ok(_) if source.offset() <= size => break beacon,
+            Ok(_) | Err(FileErr::NotEnoughBytes) if beacon > 0 => back = back * 2 + 1,
+            Ok(_) => break beacon,
+            Err(err) => return Err(err),
+        }
+    };
+    let mut whole = 0_u64;
+    while source.offset() < size {
+        match source.next().await {
+            Ok(_) if source.offset() <= size => whole += 1,
+            // The message that was not whole yet has been read into: the way here is read again,
+            // and it stays ahead.
+            Ok(_) | Err(FileErr::NotEnoughBytes) => {
+                source.rewind(SeqPos::At(beacon)).await?;
+                for _ in 0..whole {
+                    source.next().await?;
+                }
+                break;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+impl Open for Origin {
+    type Reader = Reader;
+
+    async fn open(&self, target: SeekTarget, skip_one: bool) -> Result<Reader, BoxError> {
+        // The end is the one of this moment, so its size is taken before anything else.
+        let size = match target {
+            SeekTarget::End => Some(
+                tokio::fs::metadata(self.file.path())
+                    .await
+                    .map_err(box_err)?
+                    .len(),
+            ),
+            _ => None,
+        };
+        // Positioned as a plain reader of the file, and set to follow it only once it is there.
+        let mut source = MessageSource::new(self.file.clone(), StreamMode::Replay)
+            .await
+            .map_err(box_err)?;
+        match size {
+            Some(size) => to_end(&mut source, size).await,
+            None => source.seek(&self.key, &SHARD, target).await,
+        }
+        .map_err(box_err)?;
+        if self.follows {
+            source
+                .switch_to(FileSourceType::FileSource)
+                .await
+                .map_err(box_err)?;
+        }
+        let mut reader = Reader::Own {
+            source: Box::new(source),
+            key: self.key.clone(),
+            follows: self.follows,
+        };
+        if skip_one {
+            reader.next().await.map_err(box_err)?;
+        }
+        Ok(reader)
+    }
 }
 
 impl Source for Reader {
     async fn next(&mut self) -> Result<SharedMessage, StreamErr<FileErr>> {
         match self {
             Self::Tail(consumer) => consumer.next().await,
-            Self::Replay { source, key } => loop {
+            Self::Own { source, key, .. } => loop {
                 let message = source.next().await.map_err(StreamErr::Backend)?.message;
                 if is_end_of_stream(&message) {
                     return Err(StreamErr::Backend(FileErr::StreamEnded));
@@ -509,17 +624,9 @@ impl Source for Reader {
         }
     }
 
-    async fn reposition(&mut self, target: SeekTarget) -> Result<(), FileErr> {
-        match self {
-            Self::Tail(consumer) => consumer.seek_to(target).await,
-            Self::Replay { source, key } => source.seek(key, &SHARD, target).await,
-        }
-    }
-
     fn repositions_after_end(&self) -> bool {
-        // The client's consumer task ends with the stream it tails; the file itself stays
-        // readable from anywhere.
-        matches!(self, Self::Replay { .. })
+        // A live subscription ends with the stream it tails; a replay stays open to seeks.
+        matches!(self, Self::Own { follows: false, .. })
     }
 }
 
@@ -572,8 +679,9 @@ fn delivery<Env: Envelope>(
     }
 }
 
-async fn drive<Env: Envelope>(
-    mut reader: impl Source,
+async fn drive<Env: Envelope, Opener: Open>(
+    // The reader in use, and what opens the ones seeks replace it with.
+    (mut reader, opener): (Opener::Reader, Opener),
     out: mpsc::Sender<Stamped<Env>>,
     mut cmd_rx: mpsc::UnboundedReceiver<SeekCmd>,
     epoch: Arc<AtomicU64>,
@@ -582,23 +690,39 @@ async fn drive<Env: Envelope>(
     envelope: Env,
 ) {
     // The generation the reader is positioned in, published through `epoch` to the subscription's
-    // filter. Only this task advances it, and only once a reposition has run.
+    // filter. Only this task advances it, and only once a new reader is in place.
     let mut generation = 0;
     // Set once the stream ended. The driver then serves seeks only, and the subscription stays
     // repositionable until it is dropped.
     let mut idle = false;
     'read: loop {
-        let next = tokio::select! {
-            biased;
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else { break };
-                if serve(&mut reader, cmd, &mut generation, &epoch, &stream, &closed).await {
-                    idle = false;
+        let step = {
+            // Kept across the commands: a seek that is refused leaves this read to finish, since a
+            // reader of its own loses its place in the file when a read is dropped halfway.
+            let mut read = pin!(reader.next());
+            loop {
+                tokio::select! {
+                    biased;
+                    cmd = cmd_rx.recv() => {
+                        let Some(cmd) = cmd else { break 'read };
+                        let moved =
+                            serve(&opener, cmd, &mut generation, &epoch, &stream, &closed).await;
+                        if let Some(moved) = moved {
+                            break Err(moved);
+                        }
+                    }
+                    () = out.closed() => break 'read,
+                    next = &mut read, if !idle => break Ok(next),
                 }
+            }
+        };
+        let next = match step {
+            Ok(next) => next,
+            Err(moved) => {
+                reader = moved;
+                idle = false;
                 continue;
             }
-            () = out.closed() => break,
-            next = reader.next(), if !idle => next,
         };
         let (item, after) = delivery(next, &reader, &stream, &envelope);
         let permit = match out.try_reserve() {
@@ -611,8 +735,11 @@ async fn drive<Env: Envelope>(
                     biased;
                     cmd = cmd_rx.recv() => {
                         let Some(cmd) = cmd else { break 'read };
-                        if serve(&mut reader, cmd, &mut generation, &epoch, &stream, &closed).await {
+                        let moved =
+                            serve(&opener, cmd, &mut generation, &epoch, &stream, &closed).await;
+                        if let Some(moved) = moved {
                             // What was read belongs to the old position and goes with it.
+                            reader = moved;
                             idle = false;
                             continue 'read;
                         }
@@ -636,26 +763,26 @@ async fn drive<Env: Envelope>(
     }
 }
 
-/// Runs one seek on the reader and answers it; `true` when the reader moved.
+/// Runs one seek and answers it, returning the reader that takes the old one's place.
 ///
-/// A reader that moved opens a new generation: everything read before it, queued for the handler
-/// or still held by the driver, is discarded on the way out. A refused seek leaves the reader and
-/// every queued delivery where they were. Once the connection has shut down every seek is
-/// refused: a seeker that outlived the broker must not report a reposition.
-async fn serve(
-    reader: &mut impl Source,
+/// A new reader opens a new generation: everything read before it, queued for the handler or still
+/// held by the driver, is discarded on the way out. A refused seek opens none, and leaves the
+/// reader in use and every queued delivery where they were. Once the connection has shut down every
+/// seek is refused: a seeker that outlived the broker must not report a reposition.
+async fn serve<Opener: Open>(
+    opener: &Opener,
     SeekCmd { position, done }: SeekCmd,
     generation: &mut u64,
     epoch: &AtomicU64,
     stream: &str,
     closed: impl Fn() -> bool + Send + Sync,
-) -> bool {
+) -> Option<Opener::Reader> {
     if closed() {
         let _ = done.send(Err(SeaFileError::Seek {
             stream: stream.to_owned(),
             source: Box::from("the broker has shut down"),
         }));
-        return false;
+        return None;
     }
     // Whether the reader reads one message past the target before the subscription delivers.
     let mut skip_one = false;
@@ -679,29 +806,30 @@ async fn serve(
                     let _ = done.send(Err(SeaFileError::Invalid(format!(
                         "'{millis}' is not a valid timestamp: {err}"
                     ))));
-                    return false;
+                    return None;
                 }
             }
         }
     };
-    // The client's seek is not cancel-safe: it runs here to completion, never inside a racing
-    // select arm.
-    let mut result = reader.reposition(target).await.map_err(box_err);
-    if result.is_ok() && skip_one {
-        result = reader.next().await.map(drop).map_err(box_err);
-    }
-    let moved = result.is_ok();
-    if moved {
+    // Opening is not cancel-safe: it runs here to completion, never inside a racing select arm.
+    let (reader, result) = match opener.open(target, skip_one).await {
+        Ok(reader) => (Some(reader), Ok(())),
+        Err(source) => (
+            None,
+            Err(SeaFileError::Seek {
+                stream: stream.to_owned(),
+                source,
+            }),
+        ),
+    };
+    if reader.is_some() {
         // Published before the answer (Release, paired with the filter's Acquire load), so once
         // the seek returns, nothing read at the old position reaches the handler.
         *generation += 1;
         epoch.store(*generation, Ordering::Release);
     }
-    let _ = done.send(result.map_err(|source| SeaFileError::Seek {
-        stream: stream.to_owned(),
-        source,
-    }));
-    moved
+    let _ = done.send(result);
+    reader
 }
 
 #[cfg(test)]
@@ -725,6 +853,9 @@ mod tests {
     struct Log {
         messages: Vec<SharedMessage>,
         next: usize,
+        /// Holds the first read halfway: it has taken its message out of the log and hands it over
+        /// once released. Dropped there, the message is gone, as with a read of the file.
+        held: Option<oneshot::Receiver<()>>,
     }
 
     impl Log {
@@ -747,38 +878,57 @@ mod tests {
                     )
                 })
                 .collect();
-            Self { messages, next: 0 }
+            Self {
+                messages,
+                next: 0,
+                held: None,
+            }
         }
     }
 
     impl Source for Log {
-        fn next(&mut self) -> impl Future<Output = Result<SharedMessage, StreamErr<FileErr>>> {
+        async fn next(&mut self) -> Result<SharedMessage, StreamErr<FileErr>> {
             let message = self.messages.get(self.next).cloned();
             if message.is_some() {
                 self.next += 1;
             }
-            ready(message.ok_or(StreamErr::Backend(FileErr::NotEnoughBytes)))
+            if let Some(held) = self.held.take() {
+                let _ = held.await;
+            }
+            message.ok_or(StreamErr::Backend(FileErr::NotEnoughBytes))
         }
 
-        fn reposition(&mut self, target: SeekTarget) -> impl Future<Output = Result<(), FileErr>> {
+        fn repositions_after_end(&self) -> bool {
+            true
+        }
+    }
+
+    /// Opens the log of that many messages again, at the position a seek asks for.
+    struct Logs(u8);
+
+    impl Open for Logs {
+        type Reader = Log;
+
+        fn open(
+            &self,
+            target: SeekTarget,
+            skip_one: bool,
+        ) -> impl Future<Output = Result<Log, BoxError>> {
+            let mut log = Log::of(self.0);
             let next = match target {
                 SeekTarget::Beginning => 0,
-                SeekTarget::End => self.messages.len(),
-                // Past the last message, as the file refuses it: the reader stays where it was.
-                SeekTarget::SeqNo(sequence) if sequence > self.messages.len() as u64 => {
-                    return ready(Err(FileErr::SeekErr(SeekErr::OutOfBound)));
+                SeekTarget::End => log.messages.len(),
+                // Past the last message, as the file refuses it.
+                SeekTarget::SeqNo(sequence) if sequence > log.messages.len() as u64 => {
+                    return ready(Err(box_err(FileErr::SeekErr(SeekErr::OutOfBound))));
                 }
                 SeekTarget::SeqNo(sequence) => {
                     usize::try_from(sequence.saturating_sub(1)).expect("the sequence fits")
                 }
                 SeekTarget::Timestamp(_) => unreachable!("these tests seek by sequence"),
             };
-            self.next = next;
-            ready(Ok(()))
-        }
-
-        fn repositions_after_end(&self) -> bool {
-            true
+            log.next = next + usize::from(skip_one);
+            ready(Ok(log))
         }
     }
 
@@ -802,6 +952,7 @@ mod tests {
             &Handle::current(),
             "orders".to_owned(),
             Log::of(backlog),
+            Logs(backlog),
             || false,
             Rs,
         );
@@ -831,6 +982,7 @@ mod tests {
             &Handle::current(),
             "orders".to_owned(),
             Log::of(3),
+            Logs(3),
             || false,
             Rs,
         );
@@ -861,6 +1013,7 @@ mod tests {
             &Handle::current(),
             "orders".to_owned(),
             Log::of(2),
+            Logs(2),
             || false,
             Rs,
         );
@@ -887,6 +1040,7 @@ mod tests {
             &Handle::current(),
             "orders".to_owned(),
             Log::of(3),
+            Logs(3),
             || false,
             Rs,
         );
@@ -910,6 +1064,7 @@ mod tests {
             &Handle::current(),
             "orders".to_owned(),
             Log::of(3),
+            Logs(3),
             || false,
             Rs,
         );
@@ -937,6 +1092,7 @@ mod tests {
             &Handle::current(),
             "orders".to_owned(),
             Log::of(5),
+            Logs(5),
             || false,
             Rs,
         );
@@ -952,6 +1108,38 @@ mod tests {
             .expect_err("no message carries that sequence");
 
         for expected in 2..=5 {
+            assert_eq!(next_body(&mut stream).await, Some(expected));
+        }
+        assert_eq!(next_body(&mut stream).await, None);
+    }
+
+    /// A seek refused while a read is halfway: the read finishes, so its message is not lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_seek_leaves_the_read_in_progress_to_finish() {
+        let (release, held) = oneshot::channel();
+        let mut log = Log::of(3);
+        log.held = Some(held);
+        let mut subscriber = FileSubscriber::spawn(
+            &Handle::current(),
+            "orders".to_owned(),
+            log,
+            Logs(3),
+            || false,
+            Rs,
+        );
+        let seeker = subscriber.seeker();
+        let mut stream = std::pin::pin!(subscriber.stream());
+        // Lets the driver start the first read.
+        tokio::task::yield_now().await;
+
+        tokio::time::timeout(STUCK, seeker.seek(FilePosition::sequence(9)))
+            .await
+            .expect("the seek completes")
+            .expect_err("no message carries that sequence");
+        // A driver that dropped the read has dropped what it waited on.
+        let _ = release.send(());
+
+        for expected in 1..=3 {
             assert_eq!(next_body(&mut stream).await, Some(expected));
         }
         assert_eq!(next_body(&mut stream).await, None);

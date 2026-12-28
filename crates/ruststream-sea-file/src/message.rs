@@ -22,14 +22,14 @@ pub const SEQUENCE_HEADER: &str = "stream-sequence";
 /// defines: seeking to one redelivers exactly that message (the transport's sequence rewind
 /// is inclusive). The other forms keep the transport's own semantics: `Beginning` replays
 /// everything retained, `End` skips to the tip, and `Timestamp` resumes at the earliest
-/// message strictly later than the instant (milliseconds since the Unix epoch).
+/// message strictly later than the instant (milliseconds since the Unix epoch). A message another
+/// writer has written only in part is not behind the tip, so a seek to `End` delivers it.
 ///
 /// Seek to a position the stream has reached, or to the sequence it writes next, which is the
 /// tip: a service that handled every message resumes there. A sequence further ahead, and an
 /// instant later than every message it holds, are both refused - the transport reads forward
-/// looking for the message and runs out of file - and the subscription ends with that refusal
-/// rather than staying where it was. A captured position, the beginning and the tip are always
-/// safe; a number a service worked out for itself is what needs the care.
+/// looking for the message and runs out of file - and the subscription stays where it was. A
+/// captured position, the beginning and the tip are always within the file.
 ///
 /// The
 /// [FilePosition](https://powersemmi.github.io/ruststream-sea-file/latest/components/positions/)

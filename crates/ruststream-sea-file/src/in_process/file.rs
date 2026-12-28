@@ -178,7 +178,6 @@ impl MemoryFile {
     /// seek that was already resolved.
     fn request_seek(
         &self,
-        id: SubscriptionId,
         stream: &str,
         to: FilePosition,
         control: &SeekControl,
@@ -188,7 +187,7 @@ impl MemoryFile {
             stream: stream.to_owned(),
             source: Box::from(why),
         };
-        let mut inner = self.lock();
+        let inner = self.lock();
         if inner.closed {
             return Err(refused("the broker has shut down"));
         }
@@ -208,17 +207,8 @@ impl MemoryFile {
         let target = match resolve(entries, to) {
             Ok(target) => target,
             Err(Unresolved::Invalid(why)) => return Err(SeaFileError::Invalid(why)),
-            // A replay reads the file itself, and that reader stays where it was.
-            Err(Unresolved::Refused(why)) if replay => return Err(refused(why)),
-            Err(Unresolved::Refused(why)) => {
-                // The file client's consumer does not survive a refused seek: it reports the
-                // refusal and then the end of the stream, so this subscription ends the same way.
-                inner.registry.close(id);
-                drop(inner);
-                control.ended.store(true, Ordering::Release);
-                control.waker.wake();
-                return Err(refused(why));
-            }
+            // The file refuses before the reader in use is touched: the subscription stays.
+            Err(Unresolved::Refused(why)) => return Err(refused(why)),
         };
         let replay: Vec<SharedMessage> = entries
             .iter()
@@ -292,8 +282,7 @@ struct SeekControl {
     /// Deliveries stamped below this sequence are stale copies from before a seek, and are
     /// dropped by the polling side.
     watermark: AtomicU64,
-    /// Set when a seek was refused, which ends the subscription, and when the subscription is
-    /// dropped.
+    /// Set when the subscription is dropped.
     ended: AtomicBool,
     /// Wakes the subscription's stream after `pending` or `ended` is set.
     waker: AtomicWaker,
@@ -328,7 +317,6 @@ impl SeekControl {
 #[derive(Clone)]
 pub(crate) struct LogSeeker {
     file: Arc<MemoryFile>,
-    id: SubscriptionId,
     stream: Arc<str>,
     control: Arc<SeekControl>,
     replay: bool,
@@ -341,11 +329,11 @@ impl LogSeeker {
     ///
     /// Returns [`SeaFileError::Seek`] once the broker has shut down, once the subscription is
     /// closed, once a live subscription read the end-of-stream mark, and when the position names
-    /// nothing the log holds (which ends a live subscription and leaves a replay where it was),
+    /// nothing the log holds (the subscription stays where it was),
     /// and [`SeaFileError::Invalid`] for an instant no timestamp can hold.
     pub(crate) fn request(&self, to: FilePosition) -> Result<(), SeaFileError> {
         self.file
-            .request_seek(self.id, &self.stream, to, &self.control, self.replay)
+            .request_seek(&self.stream, to, &self.control, self.replay)
     }
 }
 
@@ -372,7 +360,6 @@ impl FileQueue {
     pub(crate) fn seeker(&self) -> LogSeeker {
         LogSeeker {
             file: Arc::clone(&self.file),
-            id: self.id,
             stream: Arc::clone(&self.stream),
             control: Arc::clone(&self.seek),
             replay: self.replay,
@@ -380,7 +367,7 @@ impl FileQueue {
     }
 
     /// The next delivery, or `None` once the subscription has ended: at the end-of-stream mark, at
-    /// the end of the file for a replay, or after a refused seek.
+    /// the end of the file for a replay.
     pub(crate) fn poll_next<Env: Envelope>(
         &mut self,
         cx: &mut Context<'_>,
@@ -466,7 +453,7 @@ impl Drop for FileQueue {
 
 /// Why a position resolves to nothing.
 enum Unresolved {
-    /// The position names no message the log holds; the file refuses it and the subscription ends.
+    /// The position names no message the log holds; the file refuses it.
     Refused(&'static str),
     /// The position is not one the transport can express; the subscription stays where it was.
     Invalid(String),

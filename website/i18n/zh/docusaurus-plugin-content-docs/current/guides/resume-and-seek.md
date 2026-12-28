@@ -73,7 +73,7 @@ import TabItem from '@theme/TabItem';
 处理器用 [`Ctx<SeekHandle>`](../components/positions/seek.md) 移动它自己的订阅。
 `seek(FilePosition::end())` 跳过积压，从末端继续；`seek(FilePosition::sequence(n))` 回到第 `n` 条消息，或者向前越过一段已知会失败的消息。
 从旧位置已排入队列的投递被丢弃，下一次投递来自新位置。
-定位到文件下一个写入序号之后的序号会被拒绝并返回错误：实时订阅随之结束，[重放](../components/subscriptions/replay.md)则留在原处。
+定位到文件下一个写入序号之后的序号会被拒绝并返回错误：订阅留在原处，无论是实时订阅还是[重放](../components/subscriptions/replay.md)。
 批处理器通过 [`FileBatchContext`](../components/positions/batch-context.md) 拿到同一个句柄。
 
 ## 测试恢复 {/* #testing-the-resume */}

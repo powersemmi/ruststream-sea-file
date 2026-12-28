@@ -17,7 +17,7 @@ export const words = {
   "survey": ["Survey the beacons", "narrow the region"],
   "rewind": ["Rewind", "to that beacon"],
   "scan": ["Read forward", "to the target"],
-  "replay": ["A replay: the crate reads the message source itself,", "so the end comes after the last message"],
+  "replay": ["A replay or a sought subscription: the crate", "reads the message source itself"],
   "bytes": "bytes",
   "next": "next()",
   "seek": "seek"
@@ -41,7 +41,7 @@ per call.
 
 A live [subscription](../../components/subscriptions/file-stream.md) is that consumer, opened in
 real-time mode and positioned at the tip. It waits for the next write instead of ending at the end
-of the file.
+of the file. Once it has been sought, it reads the message source directly, as a replay does.
 
 A [replay](../../components/subscriptions/replay.md) reads the message source directly and skips
 the other keys. The client's own replay reads ahead and reports the end while that read-ahead is
@@ -51,7 +51,8 @@ A seek to the beginning or the end moves straight there. A seek to a sequence nu
 surveys the beacons for the region that holds it, rewinds to that beacon, and reads forward to the
 first message with that number or later, or strictly after that instant. Reading past the end of
 the file refuses the seek, and the source goes back to where it was. A seek cannot be interrupted
-halfway, so the crate runs it on a task of its own, as [Seeking](../seeking.md) draws.
+halfway, and the live consumers of a file share one message source. So the crate runs it on a message
+source opened for the subscription that asked, as [Seeking](../seeking.md) draws.
 
 Nothing in the file records how far a reader got, so a service that restarts resumes from a
 [position it stored itself](../../components/positions/start-at.md).

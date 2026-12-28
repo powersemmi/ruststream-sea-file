@@ -81,8 +81,11 @@ pub enum SeaFileError {
     Invalid(String),
 }
 
+/// The crate's source form of a client error.
+pub(crate) type BoxError = Box<dyn StdError + Send + Sync>;
+
 /// Boxes a client error into the crate's `Box<dyn StdError>` source form.
-pub(crate) fn box_err<E>(err: E) -> Box<dyn StdError + Send + Sync>
+pub(crate) fn box_err<E>(err: E) -> BoxError
 where
     E: StdError + Send + Sync + 'static,
 {

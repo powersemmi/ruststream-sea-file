@@ -108,14 +108,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_sequence_the_file_has_not_written_ends_the_subscription()
+    async fn a_sequence_the_file_has_not_written_leaves_the_subscription_where_it_was()
     -> Result<(), Box<dyn Error>> {
         let file = FileBroker::new("/var/lib/jobs/jobs.ss");
         record(&file, run(9)).await?;
         let tb = TestApp::start(app(file)).await?;
         tb.settle().await?;
 
-        // The seek is refused, and the live subscription ends with the refusal.
+        // The seek is refused, and the live subscription reads on from where it was.
         tb.broker::<FileBroker>()
             .message(&Job {
                 id: 6,
@@ -123,7 +123,7 @@ mod tests {
             })
             .publish()
             .await?;
-        assert_eq!(worked(&tb), [1, 2]);
+        assert_eq!(worked(&tb), [1, 2, 3, 4, 5, 6]);
         tb.shutdown().await?;
         Ok(())
     }

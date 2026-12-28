@@ -12,7 +12,7 @@ import TabItem from '@theme/TabItem';
 
 A stream file keeps its log, so a subscription opens at a place in it with [`start_at`](./start-at.md), and a handler moves it with a [seek](./seek.md).
 `FilePosition::beginning()` is the first message the file retains under the key.
-`FilePosition::end()` is the tip, where the next append lands.
+`FilePosition::end()` is the tip, where the next append lands; a message another writer has written only in part at that moment is not behind the tip, so it is delivered.
 `FilePosition::sequence(n)` is message number `n` of the key, and the message itself is delivered again.
 A stream key is numbered from one, and the numbering carries on when a later run appends to the same file.
 `FilePosition::timestamp(millis)` is the first message stamped strictly later than that instant, in milliseconds since the Unix epoch.

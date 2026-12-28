@@ -82,7 +82,7 @@ use crate::error::{SeaFileError, box_err};
 #[cfg(feature = "testing")]
 use crate::in_process::{Budget, Fit, MemoryFile};
 use crate::stream::FileStream;
-use crate::subscriber::{FileSubscriber, Reader};
+use crate::subscriber::{FileSubscriber, Origin, Reader};
 
 mod publish;
 
@@ -705,14 +705,19 @@ impl<Env: Envelope> ConnectedFileBroker<Env> {
             stream: stream.clone(),
             source,
         };
+        let origin = Origin {
+            file: FileId::new(self.core.path.clone()),
+            key: key.clone(),
+            follows: !descriptor.replay_value(),
+        };
         let reader = if descriptor.replay_value() {
-            let file_id = FileId::new(self.core.path.clone());
-            let source = MessageSource::new(file_id, StreamMode::Replay)
+            let source = MessageSource::new(origin.file.clone(), StreamMode::Replay)
                 .await
                 .map_err(|e| subscribe_err(box_err(e)))?;
-            Reader::Replay {
+            Reader::Own {
                 source: Box::new(source),
                 key,
+                follows: false,
             }
         } else {
             let mut options = FileConsumerOptions::new(ConsumerMode::RealTime);
@@ -737,6 +742,7 @@ impl<Env: Envelope> ConnectedFileBroker<Env> {
             &disk.runtime,
             stream,
             reader,
+            origin,
             move || core.closed.load(Ordering::Acquire),
             envelope,
         ))
