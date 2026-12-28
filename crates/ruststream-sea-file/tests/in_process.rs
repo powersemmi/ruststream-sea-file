@@ -253,6 +253,40 @@ async fn a_refused_seek_leaves_a_replay_where_it_was_in_process() {
     connected.shutdown().await.expect("shutdown");
 }
 
+/// A live subscription refused more than once stays where it was, as on a file: what the file is
+/// given next still arrives.
+#[tokio::test]
+async fn a_refused_seek_leaves_a_live_subscription_where_it_was_in_process() {
+    let connected = FileBroker::new(PATH)
+        .connect_in_process()
+        .await
+        .expect("connects");
+    let mut tail = connected
+        .subscribe_stream(FileStream::new("orders"))
+        .await
+        .expect("subscription opens");
+    let seeker = tail.seeker();
+    for _ in 0..2 {
+        seeker
+            .seek(FilePosition::sequence(9))
+            .await
+            .expect_err("no message carries that sequence");
+    }
+    connected
+        .publisher()
+        .publish(OutgoingMessage::new("orders", b"one".as_slice()), None)
+        .await
+        .expect("publish");
+    let mut stream = pin!(tail.stream());
+    let delivered = tokio::time::timeout(REPLAY_BOUND, stream.next())
+        .await
+        .expect("the subscription delivers")
+        .expect("the subscription goes on after a refused seek")
+        .expect("delivery is ok");
+    assert_eq!(delivered.payload(), b"one".as_slice());
+    connected.shutdown().await.expect("shutdown");
+}
+
 /// A live subscription that read the end-of-stream mark cannot be moved: on a file the client's
 /// consumer ends with the stream it tailed, so the seek is refused rather than replayed.
 #[tokio::test]

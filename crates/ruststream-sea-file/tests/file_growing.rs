@@ -4,12 +4,13 @@
 //! by hand out of a recorded one: a prefix of it, to which the rest is appended later.
 
 use crate::common;
-use crate::file_positions::next_payload;
+use crate::file_positions::{next_payload, now_millis};
 
 use std::io::Write as _;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use ruststream::{
     Broker, ConnectedBroker, OutgoingMessage, Publisher, Seekable, Seeker, Subscriber,
@@ -23,6 +24,8 @@ const BEACON: u64 = 1024;
 struct Recording {
     bytes: Vec<u8>,
     ends: Vec<u64>,
+    /// An instant between the first message's stamp and the second's.
+    after_first: u64,
 }
 
 /// Records one message of each size under [`STREAM`], marked with its number from one.
@@ -41,17 +44,28 @@ async fn record_bodies(bodies: Vec<Vec<u8>>) -> Recording {
         .expect("file opens");
     let publisher = connected.publisher();
     let mut ends = Vec::new();
+    let mut after_first = 0;
     for body in bodies {
         publisher
             .publish(OutgoingMessage::new(STREAM, body.as_slice()), None)
             .await
             .expect("publish succeeds");
         ends.push(std::fs::metadata(&path).expect("the file exists").len());
+        if ends.len() == 1 {
+            // Stamps are kept to the millisecond, so the instant needs one of its own.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            after_first = now_millis();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
     connected.shutdown().await.expect("shutdown succeeds");
     let bytes = std::fs::read(&path).expect("the file is readable");
     let _ = std::fs::remove_file(&path);
-    Recording { bytes, ends }
+    Recording {
+        bytes,
+        ends,
+        after_first,
+    }
 }
 
 fn append(path: &str, bytes: &[u8]) {
@@ -137,6 +151,49 @@ fn a_seek_to_the_end_stops_before_a_message_torn_past_a_beacon() {
 fn a_seek_to_the_end_steps_back_over_every_beacon_of_a_message_written_in_part() {
     a_seek_to_the_end_of_a_torn_file([100, 100, 9000, 100], |recording| {
         beacon_after(recording.ends[1]) + 6 * BEACON + 200
+    });
+}
+
+/// A search of the client's reads the file's last beacon, so one written in part must not end it.
+#[test]
+fn a_sequence_or_timestamp_seek_beside_a_beacon_written_in_part_lands() {
+    common::on_a_file(async {
+        let recording = recording(&[100, 100, 1500]).await;
+        let whole = usize::try_from(recording.ends[1]).expect("fits");
+        let cut = usize::try_from(beacon_after(recording.ends[1]) + 4).expect("fits");
+        for (what, to, first) in [
+            ("a retained sequence", FilePosition::sequence(2), 2),
+            ("the next sequence", FilePosition::sequence(3), 3),
+            (
+                "an instant",
+                FilePosition::timestamp(recording.after_first),
+                2,
+            ),
+        ] {
+            let path = common::tmp_path("torn-search");
+            std::fs::write(&path, &recording.bytes[..whole]).expect("the prefix is written");
+            let connected = FileBroker::new(&path)
+                .existing_only()
+                .connect()
+                .await
+                .expect("file opens");
+            let mut subscriber = connected
+                .subscribe_stream(FileStream::new(STREAM))
+                .await
+                .expect("subscription opens");
+            let seeker = subscriber.seeker();
+            let mut stream = pin!(subscriber.stream());
+            append(&path, &recording.bytes[whole..cut]);
+
+            seeker.seek(to).await.expect(what);
+            append(&path, &recording.bytes[cut..]);
+
+            for mark in first..=3 {
+                assert_eq!(next_payload(&mut stream, what).await.0, mark, "{what}");
+            }
+            connected.shutdown().await.expect("shutdown succeeds");
+            let _ = std::fs::remove_file(&path);
+        }
     });
 }
 

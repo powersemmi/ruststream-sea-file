@@ -49,7 +49,9 @@ still undelivered, so the crate does not use it.
 
 A seek to the beginning or the end moves straight there. A seek to a sequence number or an instant
 surveys the beacons for the region that holds it, rewinds to that beacon, and reads forward to the
-first message with that number or later, or strictly after that instant. Reading past the end of
+first message with that number or later, or strictly after that instant. The
+client compares the messages of every stream key, so for a sequence the crate reads on until the
+subscription's own key gets there. Reading past the end of
 the file refuses the seek, and the source goes back to where it was. A seek cannot be interrupted
 halfway, and the live consumers of a file share one message source. So the crate runs it on a message
 source opened for the subscription that asked, as [Seeking](../seeking.md) draws.
