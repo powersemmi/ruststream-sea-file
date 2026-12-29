@@ -1,7 +1,7 @@
 ---
 title: Seeking
 sidebar_position: 5
-description: "A handler moves its own file subscription through the seek handle: the driver task opens a reader at the target, and what was queued from the old position is dropped."
+description: "A handler moves its own file subscription through the seek handle: the driver task opens a reader at the target, and the queue from the old position is dropped."
 ---
 
 import {Diagram} from '@site/src/components/Diagrams';

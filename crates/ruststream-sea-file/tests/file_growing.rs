@@ -36,6 +36,11 @@ async fn recording(sizes: &[usize]) -> Recording {
 
 /// Records the bodies under [`STREAM`], one message each.
 async fn record_bodies(bodies: Vec<Vec<u8>>) -> Recording {
+    record_messages(bodies.into_iter().map(|body| (STREAM, body)).collect()).await
+}
+
+/// Records each body under the stream key beside it.
+async fn record_messages(messages: Vec<(&str, Vec<u8>)>) -> Recording {
     let path = common::tmp_path("growing-recording");
     let connected = FileBroker::new(&path)
         .beacon_interval(1024)
@@ -45,9 +50,9 @@ async fn record_bodies(bodies: Vec<Vec<u8>>) -> Recording {
     let publisher = connected.publisher();
     let mut ends = Vec::new();
     let mut after_first = 0;
-    for body in bodies {
+    for (stream, body) in messages {
         publisher
-            .publish(OutgoingMessage::new(STREAM, body.as_slice()), None)
+            .publish(OutgoingMessage::new(stream, body.as_slice()), None)
             .await
             .expect("publish succeeds");
         ends.push(std::fs::metadata(&path).expect("the file exists").len());
@@ -194,6 +199,51 @@ fn a_sequence_or_timestamp_seek_beside_a_beacon_written_in_part_lands() {
             connected.shutdown().await.expect("shutdown succeeds");
             let _ = std::fs::remove_file(&path);
         }
+    });
+}
+
+/// The same for an instant after which only another key was written: it is accepted, and the next
+/// append of the subscription's own key arrives. One later than every message is refused.
+#[test]
+fn an_instant_only_another_key_is_past_is_accepted_beside_a_beacon_written_in_part() {
+    common::on_a_file(async {
+        let recording = record_messages(vec![
+            ("quiet", vec![1; 100]),
+            (STREAM, vec![2; 100]),
+            (STREAM, vec![3; 1500]),
+            ("quiet", vec![4; 100]),
+        ])
+        .await;
+        let whole = usize::try_from(recording.ends[1]).expect("fits");
+        let cut = usize::try_from(beacon_after(recording.ends[1]) + 4).expect("fits");
+        let path = common::tmp_path("torn-other-key");
+        std::fs::write(&path, &recording.bytes[..whole]).expect("the prefix is written");
+        let connected = FileBroker::new(&path)
+            .existing_only()
+            .connect()
+            .await
+            .expect("file opens");
+        let mut subscriber = connected
+            .subscribe_stream(FileStream::new("quiet"))
+            .await
+            .expect("subscription opens");
+        let seeker = subscriber.seeker();
+        let mut stream = pin!(subscriber.stream());
+        append(&path, &recording.bytes[whole..cut]);
+
+        seeker
+            .seek(FilePosition::timestamp(now_millis() + 60_000))
+            .await
+            .expect_err("no message is later than that");
+        seeker
+            .seek(FilePosition::timestamp(recording.after_first))
+            .await
+            .expect("another key has a later message");
+        append(&path, &recording.bytes[cut..]);
+
+        assert_eq!(next_payload(&mut stream, "the quiet key").await.0, 4);
+        connected.shutdown().await.expect("shutdown succeeds");
+        let _ = std::fs::remove_file(&path);
     });
 }
 

@@ -1,16 +1,21 @@
-//! Sequence positions in a file that holds several stream keys.
+//! Sequence and timestamp positions in a file that holds several stream keys.
 
 use crate::common;
-use crate::file_support::{BACKLOG, RECV_TIMEOUT, next_numbers, publish_numbers, seek_returns};
+use crate::file_support::{
+    BACKLOG, RECV_TIMEOUT, next_numbers, now_millis, publish_numbers, seek_returns,
+};
 
 use futures::StreamExt;
 #[cfg(feature = "testing")]
 use ruststream::testing::InProcess;
-use ruststream::{Broker, ConnectedBroker, Seekable, Seeker, Subscriber};
+use ruststream::{
+    Broker, ConnectedBroker, OutgoingMessage, Publisher, Seekable, Seeker, Subscriber,
+};
 use ruststream_sea_file::{
     ConnectedFileBroker, FileBroker, FilePosition, FileStream, FileSubscriber,
 };
 use std::pin::pin;
+use std::time::Duration;
 
 /// Writes the runs of one file in order: each run is a stream key and the numbers it gets, which
 /// for a key written from one are also the sequences the file gives them.
@@ -169,6 +174,41 @@ fn sequence_seeks_both_ways_among_unevenly_written_keys() {
     });
 }
 
+/// A run that ended with an end-of-stream mark leaves it between its messages and those of the next
+/// run. A sequence written behind it is found there, whether or not another key got to that number
+/// before the mark, and one past the next append is still refused.
+#[test]
+fn a_sequence_behind_an_end_of_stream_mark_is_found_among_several_keys() {
+    common::on_a_file(async {
+        for ahead in [0, 5] {
+            for replaying in [false, true] {
+                let what = format!("{ahead} of another key, replay {replaying}");
+                let path = common::tmp_path("behind-the-mark");
+                let broker = FileBroker::new(&path).end_with_eos();
+                let connected = broker.connect().await.expect("file opens");
+                write_runs(&connected, &[("a", 1..ahead + 1), ("b", 1..4)]).await;
+                connected.shutdown().await.expect("shutdown succeeds");
+
+                let connected = FileBroker::new(&path).connect().await.expect("reopens");
+                write_runs(&connected, &[("b", 4..6)]).await;
+                let mut b = open(&connected, "b", replaying).await;
+                let seeker = b.seeker();
+                let mut stream = pin!(b.stream());
+
+                seeker
+                    .seek(FilePosition::sequence(7))
+                    .await
+                    .expect_err(&what);
+                seeker.seek(FilePosition::sequence(5)).await.expect(&what);
+                assert_eq!(next_numbers(&mut stream, 1, &what).await, [5], "{what}");
+
+                connected.shutdown().await.expect("shutdown succeeds");
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    });
+}
+
 /// A live subscription of a key nothing was written to yet, on an empty file and on one that holds
 /// another key: every position such a key has is accepted, and each append arrives once.
 #[test]
@@ -258,5 +298,76 @@ fn sequence_seeks_among_keys_answer_the_same_in_process() {
         );
         assert_eq!(in_process, on_a_file);
         let _ = std::fs::remove_file(&path);
+    });
+}
+
+/// An instant after which only another key was written is accepted: a subscription passes over the
+/// older messages of its own key and waits for the next one.
+#[test]
+fn an_instant_only_another_key_is_past_waits_for_the_next_append() {
+    common::on_a_file(async {
+        let path = common::tmp_path("other-key-instant");
+        let connected = FileBroker::new(&path).connect().await.expect("file opens");
+        // Both are there from before the first message, so what the seek passes over is unread.
+        let mut a = open(&connected, "a", false).await;
+        let mut b = open(&connected, "b", false).await;
+        write_runs(&connected, &[("a", 1..3), ("b", 1..3)]).await;
+        // Stamps are kept to the millisecond, so the instant needs one of its own.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let instant = FilePosition::timestamp(now_millis());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        write_runs(&connected, &[("a", 3..5)]).await;
+
+        seek_returns(&a.seeker(), instant).await;
+        seek_returns(&b.seeker(), instant).await;
+        write_runs(&connected, &[("a", 5..6), ("b", 3..4)]).await;
+
+        assert_eq!(next_numbers(&mut pin!(a.stream()), 3, "a").await, [3, 4, 5]);
+        assert_eq!(next_numbers(&mut pin!(b.stream()), 1, "b").await, [3]);
+
+        connected.shutdown().await.expect("shutdown succeeds");
+        let _ = std::fs::remove_file(&path);
+    });
+}
+
+/// The same where the other key's later message is long and lies across the file's last beacon: how
+/// the file's bytes fall does not change the answer. An instant later than every message is
+/// refused there too, and the subscription reads on.
+#[test]
+fn an_instant_only_another_key_is_past_is_accepted_wherever_its_message_lies() {
+    common::on_a_file(async {
+        // The lengths of what the other key gets after the instant.
+        for later in [vec![100], vec![1500], vec![9000], vec![1500, 1500]] {
+            let what = format!("{later:?}");
+            let path = common::tmp_path("other-key-long");
+            let connected = FileBroker::new(&path)
+                .beacon_interval(1024)
+                .connect()
+                .await
+                .expect("file opens");
+            let mut b = open(&connected, "b", false).await;
+            write_runs(&connected, &[("b", 1..3)]).await;
+            // Stamps are kept to the millisecond, so the instant needs one of its own.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let instant = FilePosition::timestamp(now_millis());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            for length in later {
+                connected
+                    .publisher()
+                    .publish(OutgoingMessage::new("a", &vec![7; length]), None)
+                    .await
+                    .expect("publish succeeds");
+            }
+
+            let seeker = b.seeker();
+            seeker.seek(instant).await.expect(&what);
+            let ahead = FilePosition::timestamp(now_millis() + 60_000);
+            seeker.seek(ahead).await.expect_err(&what);
+            write_runs(&connected, &[("b", 3..4)]).await;
+            assert_eq!(next_numbers(&mut pin!(b.stream()), 1, &what).await, [3]);
+
+            connected.shutdown().await.expect("shutdown succeeds");
+            let _ = std::fs::remove_file(&path);
+        }
     });
 }

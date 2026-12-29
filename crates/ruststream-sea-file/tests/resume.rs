@@ -8,8 +8,10 @@
 #![cfg(feature = "testing")]
 
 use crate::common;
+use crate::file_support::{now_millis, record};
 
 use std::fmt::Display;
+use std::time::Duration;
 
 use ruststream::testing::{InProcess, TestApp};
 use ruststream_sea_file::file::prelude::*;
@@ -36,9 +38,12 @@ async fn invoice(order: &Order) -> HandlerOutcome {
 
 /// The service, opened at the first sequence the previous run did not invoice.
 fn app(file: FileBroker, resume_at: u64) -> RustStream {
-    RustStream::new(AppInfo::new("invoicing", "0.1.0")).with_broker(file, |b| {
-        b.include(invoice.start_at(FilePosition::sequence(resume_at)))
-    })
+    app_at(file, FilePosition::sequence(resume_at))
+}
+
+fn app_at(file: FileBroker, position: FilePosition) -> RustStream {
+    RustStream::new(AppInfo::new("invoicing", "0.1.0"))
+        .with_broker(file, |b| b.include(invoice.start_at(position)))
 }
 
 fn invoiced(tb: &TestApp<()>) -> Vec<u64> {
@@ -153,6 +158,27 @@ fn a_sequence_further_ahead_stops_the_service_at_startup_on_a_stream_file() {
             panic!("the file has not written the sequence after the next one");
         };
         assert_refused(&refused);
+        let _ = std::fs::remove_file(&path);
+    });
+}
+
+/// A service that opens at an instant after which only another key of the file was written starts,
+/// and invoices the next order.
+#[test]
+fn the_service_starts_at_an_instant_only_another_key_is_past_on_a_stream_file() {
+    common::on_a_file(async {
+        let path = common::tmp_path("resume-quiet-key");
+        record_on_the_file(&path).await;
+        // Stamps are kept to the millisecond, so the instant needs one of its own.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let instant = FilePosition::timestamp(now_millis());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        record(&path, "payments", 1..=1).await;
+
+        let tb = TestApp::start_live(app_at(FileBroker::new(&path), instant))
+            .await
+            .expect("the service starts and waits for the next order");
+        the_service_resumes_one_past_the_last_message(tb).await;
         let _ = std::fs::remove_file(&path);
     });
 }

@@ -699,7 +699,7 @@ impl<Env: Envelope> ConnectedFileBroker<Env> {
         // A live subscription tails the file through the client's consumer; where reading begins
         // is the framework's start_at / Seek surface. Replay is the one mode a seek cannot
         // express: it reads the retained file from the start and completes the stream at its end,
-        // and it reads the file itself - see `Reader::Replay` for why.
+        // and it reads the file itself - see `Reader::Own` for why.
         let stream = descriptor.stream().to_owned();
         let subscribe_err = |source| SeaFileError::Subscribe {
             stream: stream.clone(),

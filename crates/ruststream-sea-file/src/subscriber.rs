@@ -509,10 +509,14 @@ pub(crate) trait Source: Send + 'static {
 
 /// Where the reader a seek opens starts.
 pub(crate) enum Start {
-    /// Where the client puts a reader sought to this target.
-    At(SeekTarget),
+    /// The start of the file.
+    Beginning,
+    /// Behind the last message the file holds whole.
+    End,
     /// Behind the subscription's own message with this sequence.
-    After(SeqNo),
+    Behind(SeqNo),
+    /// Before the file's first message stamped after this instant, whatever its stream key.
+    After(Timestamp),
 }
 
 /// Opens the reader a seek moves a subscription to.
@@ -537,7 +541,8 @@ impl Origin {
     ///
     /// The client's seek looks for a sequence among the messages of every stream key, so where it
     /// stops may be another key's message, ahead of the one of this key. `source` must not follow
-    /// the file yet: a following reader waits at its end instead of reporting it.
+    /// the file yet: a following reader waits at its end instead of reporting it. An end-of-stream
+    /// mark on the way is read over: a file opened again after it goes on behind it.
     async fn pass(&self, source: &mut MessageSource, sequence: SeqNo) -> Result<(), BoxError> {
         // What the client answers for a sequence no key of the file reaches.
         let out_of_bound = || box_err(FileErr::SeekErr(SeekErr::OutOfBound));
@@ -547,9 +552,6 @@ impl Origin {
                 Err(FileErr::NotEnoughBytes) => return Err(out_of_bound()),
                 Err(err) => return Err(box_err(err)),
             };
-            if is_end_of_stream(&message) {
-                return Err(out_of_bound());
-            }
             let header = message.header();
             if header.stream_key() == &self.key && *header.sequence() >= sequence {
                 return Ok(());
@@ -603,58 +605,108 @@ async fn to_end(source: &mut MessageSource, size: u64) -> Result<(), FileErr> {
     Ok(())
 }
 
+/// Whether the file holds a message stamped after `instant`, whatever its stream key, asked of the
+/// last messages it holds whole: a file is written in the order of its stamps. `size` is the file's
+/// length, and `source` must not follow the file yet.
+async fn holds_later(
+    source: &mut MessageSource,
+    size: u64,
+    instant: Timestamp,
+) -> Result<bool, FileErr> {
+    let top = size / u64::from(source.file_header().beacon_interval);
+    let mut back = 0;
+    loop {
+        let beacon = top.saturating_sub(back);
+        let mut read = false;
+        match source.rewind(SeqPos::At(beacon)).await {
+            Ok(_) => loop {
+                match source.next().await {
+                    Ok(next) if *next.message.header().timestamp() > instant => return Ok(true),
+                    Ok(_) => read = true,
+                    Err(FileErr::NotEnoughBytes) => break,
+                    Err(err) => return Err(err),
+                }
+            },
+            Err(FileErr::NotEnoughBytes) => {}
+            Err(err) => return Err(err),
+        }
+        if read || beacon == 0 {
+            return Ok(false);
+        }
+        // No message begins behind this beacon: the last one lies across it.
+        back = back * 2 + 1;
+    }
+}
+
 impl Origin {
-    /// The client's seek, on a file that may be written meanwhile.
+    /// The client's seek, on a file that may be written meanwhile. Returns whether it got to an
+    /// answer.
     ///
     /// Its search gives up at a beacon that is written in part. A live writer completes it at
-    /// once, so the search is run again; a file left that way is read from its start.
+    /// once, so the search is run again; a file left that way has to be read from its start.
     async fn search(
         &self,
         source: &mut MessageSource,
-        target: SeekTarget,
-        instant: Option<Timestamp>,
-    ) -> Result<(), FileErr> {
+        target: impl Fn() -> SeekTarget + Send,
+    ) -> Result<bool, FileErr> {
         for _ in 0..SEARCHES {
-            let again = match &target {
-                SeekTarget::Beginning => SeekTarget::Beginning,
-                SeekTarget::End => SeekTarget::End,
-                SeekTarget::SeqNo(sequence) => SeekTarget::SeqNo(*sequence),
-                SeekTarget::Timestamp(instant) => SeekTarget::Timestamp(*instant),
-            };
-            match source.seek(&self.key, &SHARD, again).await {
+            match source.seek(&self.key, &SHARD, target()).await {
                 Err(FileErr::NotEnoughBytes) => tokio::time::sleep(SEARCH_PAUSE).await,
-                sought => return sought,
+                sought => return sought.map(|()| true),
             }
         }
-        self.read_from_start(source, instant).await
+        Ok(false)
     }
 
-    /// Puts `source` where a seek to `target` puts it, without the file's beacons: at the start of
-    /// the file for a sequence, which [`pass`](Self::pass) then reads up to, and before this key's
-    /// first message stamped after an instant.
-    async fn read_from_start(
+    /// Puts `source` behind this key's message with `sequence`.
+    async fn behind(&self, source: &mut MessageSource, sequence: SeqNo) -> Result<(), BoxError> {
+        let found = self
+            .search(source, || SeekTarget::SeqNo(sequence))
+            .await
+            .map_err(box_err)?;
+        if !found {
+            source.rewind(SeqPos::Beginning).await.map_err(box_err)?;
+        }
+        self.pass(source, sequence).await
+    }
+
+    /// Puts `source` before the first message of any stream key stamped after `instant`, and
+    /// refuses an instant later than every message of the file.
+    ///
+    /// Where only another key has such a message, the subscription waits for its own next one: what
+    /// its key holds is older than the instant.
+    async fn after(
         &self,
         source: &mut MessageSource,
-        instant: Option<Timestamp>,
+        instant: Timestamp,
+        size: u64,
     ) -> Result<(), FileErr> {
+        match self.search(source, || SeekTarget::Timestamp(instant)).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            // The client reads from the last beacon at which this key is not past the instant, so
+            // another key's later message that lies before or across that beacon is not seen. This
+            // key has no later one then, and waits at the end.
+            Err(FileErr::SeekErr(SeekErr::OutOfBound))
+                if holds_later(source, size, instant).await? =>
+            {
+                return to_end(source, size).await;
+            }
+            Err(err) => return Err(err),
+        }
+        // The same without the file's beacons. A message once read is not given again, so the
+        // ones before it are counted and read over.
         source.rewind(SeqPos::Beginning).await?;
-        let Some(instant) = instant else {
-            return Ok(());
-        };
         let mut before = 0_u64;
         loop {
-            let message = match source.next().await {
-                Ok(next) if !is_end_of_stream(&next.message) => next.message,
-                Ok(_) | Err(FileErr::NotEnoughBytes) => {
+            match source.next().await {
+                Ok(next) if *next.message.header().timestamp() > instant => break,
+                Ok(_) => before += 1,
+                Err(FileErr::NotEnoughBytes) => {
                     return Err(FileErr::SeekErr(SeekErr::OutOfBound));
                 }
                 Err(err) => return Err(err),
-            };
-            let header = message.header();
-            if header.stream_key() == &self.key && *header.timestamp() > instant {
-                break;
             }
-            before += 1;
         }
         source.rewind(SeqPos::Beginning).await?;
         for _ in 0..before {
@@ -668,35 +720,24 @@ impl Open for Origin {
     type Reader = Reader;
 
     async fn open(&self, start: Start) -> Result<Reader, BoxError> {
-        // The end is the one of this moment, so its size is taken before anything else.
-        let size = match start {
-            Start::At(SeekTarget::End) => Some(
-                tokio::fs::metadata(self.file.path())
-                    .await
-                    .map_err(box_err)?
-                    .len(),
-            ),
-            _ => None,
-        };
+        // The end is the one of this moment, so the file's size is taken before it is opened.
+        let size = tokio::fs::metadata(self.file.path())
+            .await
+            .map_err(box_err)?
+            .len();
         // Positioned as a plain reader of the file, and set to follow it only once it is there.
         let mut source = MessageSource::new(self.file.clone(), StreamMode::Replay)
             .await
             .map_err(box_err)?;
-        let (target, behind) = match start {
-            Start::At(target) => (target, None),
-            Start::After(sequence) => (SeekTarget::SeqNo(sequence), Some(sequence)),
-        };
-        let instant = match &target {
-            SeekTarget::Timestamp(instant) => Some(*instant),
-            _ => None,
-        };
-        match size {
-            Some(size) => to_end(&mut source, size).await,
-            None => self.search(&mut source, target, instant).await,
-        }
-        .map_err(box_err)?;
-        if let Some(sequence) = behind {
-            self.pass(&mut source, sequence).await?;
+        match start {
+            // Where a reader of the file opens.
+            Start::Beginning => {}
+            Start::End => to_end(&mut source, size).await.map_err(box_err)?,
+            Start::Behind(sequence) => self.behind(&mut source, sequence).await?,
+            Start::After(instant) => self
+                .after(&mut source, instant, size)
+                .await
+                .map_err(box_err)?,
         }
         if self.follows {
             source
@@ -891,17 +932,17 @@ async fn serve<Opener: Open>(
     }
     let start = match position {
         // A stream key is numbered from one, so its first message is where the file begins.
-        FilePosition::Beginning | FilePosition::Sequence(0 | 1) => Start::At(SeekTarget::Beginning),
-        FilePosition::End => Start::At(SeekTarget::End),
+        FilePosition::Beginning | FilePosition::Sequence(0 | 1) => Start::Beginning,
+        FilePosition::End => Start::End,
         // The file finds a sequence by reading forward to it, so it refuses the one its next
         // append carries, which is where a service that handled everything resumes. The message
         // before it is there to find, and reading it leaves the reader where `sequence` is or
         // will be: the file numbers a stream key without gaps.
-        FilePosition::Sequence(sequence) => Start::After(sequence - 1),
+        FilePosition::Sequence(sequence) => Start::Behind(sequence - 1),
         FilePosition::Timestamp(millis) => {
             let nanos = i128::from(millis) * 1_000_000;
             match Timestamp::from_unix_timestamp_nanos(nanos) {
-                Ok(timestamp) => Start::At(SeekTarget::Timestamp(timestamp)),
+                Ok(timestamp) => Start::After(timestamp),
                 Err(err) => {
                     let _ = done.send(Err(SeaFileError::Invalid(format!(
                         "'{millis}' is not a valid timestamp: {err}"
@@ -1012,14 +1053,14 @@ mod tests {
             let mut log = Log::of(self.0);
             let refused = || ready(Err(box_err(FileErr::SeekErr(SeekErr::OutOfBound))));
             log.next = match start {
-                Start::At(SeekTarget::Beginning) => 0,
-                Start::At(SeekTarget::End) => log.messages.len(),
-                Start::At(_) => unreachable!("these tests seek by sequence"),
+                Start::Beginning => 0,
+                Start::End => log.messages.len(),
+                Start::After(_) => unreachable!("these tests seek by sequence"),
                 // Past the last message, as the file refuses it.
-                Start::After(sequence) if sequence > log.messages.len() as u64 => {
+                Start::Behind(sequence) if sequence > log.messages.len() as u64 => {
                     return refused();
                 }
-                Start::After(sequence) => usize::try_from(sequence).expect("the sequence fits"),
+                Start::Behind(sequence) => usize::try_from(sequence).expect("the sequence fits"),
             };
             ready(Ok(log))
         }
