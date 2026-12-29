@@ -4,7 +4,7 @@
 //! by hand out of a recorded one: a prefix of it, to which the rest is appended later.
 
 use crate::common;
-use crate::file_positions::{next_payload, now_millis};
+use crate::file_support::{next_payload, now_millis};
 
 use std::io::Write as _;
 use std::pin::pin;

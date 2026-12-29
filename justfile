@@ -42,7 +42,7 @@ test:
 test-brokers:
     cargo build --workspace --all-features --examples
     cargo test --workspace --all-features --test suite -- \
-        integration_sea:: conformance_sea:: file_positions:: file_retry:: stdio_processes:: \
+        integration_sea:: conformance_sea:: file_growing:: file_keys:: file_neighbours:: file_positions:: file_retry:: stdio_processes:: \
         stdio_line_format:: both_modes:: connect_runtime:: envelopes::
     cargo test --workspace --all-features --test stdio_retry --test connect_runtime_stdio
 
