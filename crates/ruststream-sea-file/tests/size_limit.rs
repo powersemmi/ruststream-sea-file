@@ -4,11 +4,13 @@
 //! The in-process file counts each record in the bytes the client writes for it, beacons
 //! included, so a test of a capped service does not succeed where the real file fails.
 
+use crate::common::Raw;
+use ruststream::runtime::PublishExt as _;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use ruststream::testing::{InProcess, TestableBroker};
-use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher};
+use ruststream::{Broker, ConnectedBroker};
 use ruststream_sea_file::{ConnectedFileBroker, FileBroker};
 use sea_streamer_file::{FileErr, FileId, MessageSource, StreamMode};
 use sea_streamer_types::{Buffer as _, Message as _};
@@ -52,9 +54,7 @@ async fn publish_all(connected: &ConnectedFileBroker, records: &[Record]) -> Vec
     let mut accepted = Vec::new();
     for (n, (key, len)) in records.iter().enumerate() {
         let bytes = payload(n, *len);
-        let result = publisher
-            .publish(OutgoingMessage::new(key, &bytes[..]), None)
-            .await;
+        let result = publisher.message(&Raw(bytes)).to(*key).publish().await;
         accepted.push(result.is_ok());
     }
     accepted

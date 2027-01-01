@@ -558,6 +558,8 @@ impl<Env: Envelope> Subscriber for StdioSubscriber<Env> {
     type Message = SeaMessage<Env>;
     type Error = SeaFileError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     fn stream(&mut self) -> impl Stream<Item = Result<SeaMessage<Env>, SeaFileError>> + Send + '_ {
         self.inner.stream()
     }

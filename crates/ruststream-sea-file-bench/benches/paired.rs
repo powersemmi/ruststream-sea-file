@@ -82,10 +82,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
-use ruststream::runtime::RunningApp;
+use ruststream::runtime::{PublishExt as _, RunningApp};
 use ruststream::{
-    AckError, ConnectedBroker as _, IncomingMessage as _, OutgoingMessage, Publisher as _,
-    Settle as _, Subscriber as _,
+    AckError, ConnectedBroker as _, IncomingMessage as _, Settle as _, Subscriber as _,
 };
 use ruststream_sea_file::file::prelude::*;
 use ruststream_sea_file::{ConnectedFileBroker, FileSubscriber};
@@ -641,6 +640,10 @@ async fn adapter_replay(names: &Names, messages: usize, body: &Payload) -> Sampl
     sample
 }
 
+/// Bytes the message builder publishes as they are, with no codec.
+#[derive(Outgoing, Serialized)]
+struct Raw(Vec<u8>);
+
 async fn adapter_tail(names: &Names, messages: usize, body: &Payload) -> Sample {
     // `connect` creates the file and primes it, which is what lets a live subscription open.
     let connected = connect(&names.path).await;
@@ -655,14 +658,16 @@ async fn adapter_tail(names: &Names, messages: usize, body: &Payload) -> Sample 
         let (publisher, stream, bytes, run) = (
             publisher,
             names.stream.clone(),
-            body.bytes.clone(),
+            Raw(body.bytes.clone()),
             run.clone(),
         );
         async move {
             for sent in 1..=messages {
                 hold_back(sent, &run).await;
                 publisher
-                    .publish(OutgoingMessage::new(&stream, &bytes), None)
+                    .message(&bytes)
+                    .to(&stream)
+                    .publish()
                     .await
                     .expect("the publish reaches the file");
             }

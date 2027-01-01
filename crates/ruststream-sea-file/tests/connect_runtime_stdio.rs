@@ -6,14 +6,14 @@
 //! every stdio consumer and producer in the process, so a second test beside it would be torn down
 //! by it.
 
+use ruststream::runtime::PublishExt as _;
+use ruststream::{Outgoing, Serialized};
 use std::pin::pin;
 use std::thread;
 use std::time::Duration;
 
 use futures::StreamExt;
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Subscribe, Subscriber,
-};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Subscribe, Subscriber};
 use ruststream_sea_file::{ConnectedStdioBroker, StdioBroker, StdioSubscriber};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
@@ -21,6 +21,10 @@ use tokio::time::timeout;
 
 /// How long the line is given to come round.
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bytes the message builder publishes as they are.
+#[derive(Outgoing, Serialized)]
+struct Raw(Vec<u8>);
 
 /// Opens `name` from a current-thread runtime on a thread of its own, and stops that runtime
 /// before handing the broker and the subscriber back.
@@ -57,7 +61,9 @@ async fn a_subscription_outlives_the_runtime_that_opened_it() {
 
     connected
         .publisher()
-        .publish(OutgoingMessage::new("jobs", b"line".as_slice()), None)
+        .message(&Raw(b"line".to_vec()))
+        .to("jobs")
+        .publish()
         .await
         .expect("the line is written");
 

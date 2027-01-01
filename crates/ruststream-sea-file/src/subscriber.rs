@@ -166,6 +166,8 @@ impl<Env: Envelope> Subscriber for FileSubscriber<Env> {
     type Message = FileMessage<Env>;
     type Error = SeaFileError;
 
+    const DELIVERS_BATCHES: bool = true;
+
     fn stream(&mut self) -> impl Stream<Item = Result<FileMessage<Env>, SeaFileError>> + Send + '_ {
         self.inner.stream()
     }

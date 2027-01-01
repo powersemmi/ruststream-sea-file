@@ -6,15 +6,15 @@
 //! when the thread's work does, while the connection it used lives on.
 
 use crate::common;
+use crate::common::Raw;
+use ruststream::runtime::PublishExt as _;
 
 use std::pin::pin;
 use std::thread;
 use std::time::Duration;
 
 use futures::StreamExt;
-use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Subscriber,
-};
+use ruststream::{Broker, ConnectedBroker, IncomingMessage, Subscriber};
 use ruststream_sea_file::{ConnectedFileBroker, FileBroker, FileStream, FileSubscriber};
 use tokio::runtime::Builder;
 use tokio::sync::oneshot;
@@ -50,7 +50,9 @@ async fn subscribe_elsewhere(
 async fn publish(connected: &ConnectedFileBroker, stream: &str, body: &[u8]) {
     connected
         .publisher()
-        .publish(OutgoingMessage::new(stream, body), None)
+        .message(&Raw(body.to_vec()))
+        .to(stream)
+        .publish()
         .await
         .expect("the publish appends");
 }

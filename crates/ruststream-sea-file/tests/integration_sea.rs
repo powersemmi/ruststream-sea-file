@@ -2,6 +2,8 @@
 //! broker.
 
 use crate::common;
+use crate::common::Raw;
+use ruststream::runtime::PublishExt as _;
 
 use std::future::poll_fn;
 use std::num::NonZeroUsize;
@@ -13,10 +15,11 @@ use futures::StreamExt;
 use ruststream::testing::{InProcess, TestableBroker};
 use ruststream::{
     AckError, BatchStream, BatchSubscriber, Broker, ConnectedBroker, HeaderMap, IncomingMessage,
-    OutgoingMessage, Positioned, Publisher, Seekable, Seeker, Settle, Subscribe, Subscriber,
+    OutgoingMessage, Positioned, Seekable, Seeker, Settle, Subscribe, Subscriber,
 };
 use ruststream_sea_file::{
     FileBroker, FilePosition, FileStream, SEQUENCE_HEADER, SeaFileError, StdioBroker,
+    StdioPublisher,
 };
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,10 +43,10 @@ fn file_roundtrip_preserves_payload_and_headers() {
         headers.insert("x-tenant", "acme");
         let publisher = connected.publisher();
         publisher
-            .publish(
-                OutgoingMessage::new("orders", b"{\"id\":1}".as_slice()).with_headers(headers),
-                None,
-            )
+            .message(&Raw(b"{\"id\":1}".to_vec()))
+            .to("orders")
+            .with_headers(headers)
+            .publish()
             .await
             .expect("publish succeeds");
 
@@ -86,7 +89,9 @@ fn a_finished_file_replays_and_completes() {
             let publisher = connected.publisher();
             for i in 0..3u8 {
                 publisher
-                    .publish(OutgoingMessage::new("orders", [i].as_slice()), None)
+                    .message(&Raw([i].to_vec()))
+                    .to("orders")
+                    .publish()
                     .await
                     .expect("publish succeeds");
             }
@@ -140,7 +145,9 @@ fn a_replay_delivers_the_whole_file_before_it_ends() {
             for i in 0..UNMARKED_REPLAY {
                 let body = u32::try_from(i).expect("the count fits").to_be_bytes();
                 publisher
-                    .publish(OutgoingMessage::new("orders", body.as_slice()), None)
+                    .message(&Raw(body.to_vec()))
+                    .to("orders")
+                    .publish()
                     .await
                     .expect("publish succeeds");
             }
@@ -194,7 +201,9 @@ fn the_in_process_transport_settles_the_way_a_stream_file_does() {
         let file = FileBroker::new(&path).connect().await.expect("file opens");
         let mut from_file = file.subscribe("orders").await.expect("subscription opens");
         file.publisher()
-            .publish(OutgoingMessage::new("orders", b"one".as_slice()), None)
+            .message(&Raw(b"one".to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish succeeds");
 
@@ -231,7 +240,9 @@ fn the_in_process_transport_settles_the_way_a_stream_file_does() {
         // The requeue too: neither transport takes a message back, so a handler asking for one
         // is refused on both rather than served in process alone.
         file.publisher()
-            .publish(OutgoingMessage::new("orders", b"two".as_slice()), None)
+            .message(&Raw(b"two".to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish succeeds");
         in_process.inject(OutgoingMessage::new("orders", b"two".as_slice()));
@@ -274,7 +285,9 @@ fn the_in_process_transport_positions_the_way_a_stream_file_does() {
         let file = FileBroker::new(&path).connect().await.expect("file opens");
         let mut from_file = file.subscribe("orders").await.expect("subscription opens");
         file.publisher()
-            .publish(OutgoingMessage::new("orders", b"one".as_slice()), None)
+            .message(&Raw(b"one".to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish succeeds");
 
@@ -366,7 +379,9 @@ fn a_live_subscription_completes_at_the_end_of_stream_mark() {
 
         writer
             .publisher()
-            .publish(OutgoingMessage::new("orders", b"only".as_slice()), None)
+            .message(&Raw(b"only".to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish succeeds");
         let delivered = tokio::time::timeout(RECV_TIMEOUT, stream.next())
@@ -408,7 +423,9 @@ fn a_replay_of_a_key_with_no_messages_finishes_instead_of_waiting() {
                 .expect("file opens");
             connected
                 .publisher()
-                .publish(OutgoingMessage::new("orders", b"one".as_slice()), None)
+                .message(&Raw(b"one".to_vec()))
+                .to("orders")
+                .publish()
                 .await
                 .expect("publish succeeds");
             connected.shutdown().await.expect("shutdown succeeds");
@@ -489,7 +506,9 @@ fn a_reconnect_survives_the_publishers_of_the_connection_before_it() {
         let first = FileBroker::new(&path).connect().await.expect("file opens");
         let stale = first.publisher();
         stale
-            .publish(OutgoingMessage::new("orders", [1u8].as_slice()), None)
+            .message(&Raw([1u8].to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish succeeds");
         first.shutdown().await.expect("shutdown succeeds");
@@ -514,7 +533,9 @@ fn a_reconnect_survives_the_publishers_of_the_connection_before_it() {
             RECV_TIMEOUT,
             second
                 .publisher()
-                .publish(OutgoingMessage::new("orders", [2u8].as_slice()), None),
+                .message(&Raw([2u8].to_vec()))
+                .to("orders")
+                .publish(),
         )
         .await
         .expect("a publish on the new connection must complete")
@@ -607,6 +628,16 @@ fn the_beacon_interval_reaches_the_file_and_an_invalid_one_is_refused() {
     });
 }
 
+/// Publishes `bytes` under the `pipe` key, as they are.
+async fn write_line(publisher: &StdioPublisher, bytes: &[u8]) -> Result<(), SeaFileError> {
+    publisher
+        .message(&Raw(bytes.to_vec()))
+        .to("pipe")
+        .publish()
+        .await
+        .map_err(common::sink_error)
+}
+
 /// Both stdio checks share one test: shutting the transport down ends every stdio consumer and
 /// producer in the process, so a second stdio test running beside this one would be torn down by
 /// it.
@@ -625,8 +656,7 @@ fn stdio_loopback_carries_binary_payloads_and_batches() {
 
         let raw = [0u8, 159, 146, 150, 255];
         let publisher = connected.publisher();
-        publisher
-            .publish(OutgoingMessage::new("pipe", raw.as_slice()), None)
+        write_line(&publisher, &raw)
             .await
             .expect("publish succeeds");
 
@@ -645,8 +675,7 @@ fn stdio_loopback_carries_binary_payloads_and_batches() {
             // asks for here is refused rather than silently dropped.
             assert!(matches!(message.ack().await, Err(AckError::Unsupported)));
 
-            publisher
-                .publish(OutgoingMessage::new("pipe", raw.as_slice()), None)
+            write_line(&publisher, &raw)
                 .await
                 .expect("publish succeeds");
             let requeued = tokio::time::timeout(RECV_TIMEOUT, stream.next())
@@ -662,11 +691,9 @@ fn stdio_loopback_carries_binary_payloads_and_batches() {
 
         // The client's line format drops an empty line, so a message that would become one is
         // refused at the publisher rather than lost on the way to the next process.
-        let empty = publisher
-            .publish(OutgoingMessage::new("pipe", b"".as_slice()), None)
+        let empty = write_line(&publisher, b"")
             .await
-            .expect_err("an empty message must not be transmitted")
-            .into_error();
+            .expect_err("an empty message must not be transmitted");
         assert!(
             matches!(empty, SeaFileError::Invalid(ref why) if why.contains("empty")),
             "an empty message must say why it cannot travel, got {empty:?}",
@@ -675,8 +702,7 @@ fn stdio_loopback_carries_binary_payloads_and_batches() {
         // Standard input delivers one line at a time, so the batches are assembled on the client;
         // what the mount site asks for is still the cap a batch may never exceed.
         for i in 0..3u8 {
-            publisher
-                .publish(OutgoingMessage::new("pipe", [i].as_slice()), None)
+            write_line(&publisher, &[i])
                 .await
                 .expect("publish succeeds");
         }
@@ -717,11 +743,9 @@ fn stdio_loopback_carries_binary_payloads_and_batches() {
 
         // The publisher handed out before the shutdown outlives the connection, and the pipe it
         // wrote to is gone: it must say so rather than accept a line nobody will ever read.
-        let after = publisher
-            .publish(OutgoingMessage::new("pipe", b"late".as_slice()), None)
+        let after = write_line(&publisher, b"late")
             .await
-            .expect_err("a publish through a closed transport must error")
-            .into_error();
+            .expect_err("a publish through a closed transport must error");
         assert!(
             matches!(after, SeaFileError::NotConnected),
             "a publish after shutdown must report a closed transport, got {after:?}",

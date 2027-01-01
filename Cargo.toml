@@ -17,7 +17,7 @@ authors = ["RustStream contributors"]
 ruststream-sea-file = { path = "crates/ruststream-sea-file" }
 
 # The client runs on tokio, so every build of the library needs the tokio runner.
-ruststream = { version = "0.8", default-features = false, features = ["tokio"] }
+ruststream = { version = "0.8.2", default-features = false, features = ["tokio"] }
 
 # The 1.0 release-candidate line: edition 2024 and a 1.85 floor, comfortably under this
 # workspace's own (the 0.5 stable line is over a year older). Pre-releases must be pinned
