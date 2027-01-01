@@ -962,9 +962,8 @@ mod tests {
     use std::time::Duration;
 
     use futures::future::join_all;
-    use ruststream::{
-        Broker as _, ConnectedBroker as _, OutgoingMessage, PublishMessageError, Publisher as _,
-    };
+    use ruststream::runtime::{PublishError, PublishExt as _};
+    use ruststream::{Broker as _, ConnectedBroker as _};
     use sea_streamer_file::{FileErr, FileId, MessageSource, StreamMode};
     use sea_streamer_types::{Buffer as _, Message as _, StreamKey};
     use tokio::runtime::Runtime;
@@ -982,6 +981,18 @@ mod tests {
 
     /// A limit small enough for a few messages to reach it.
     const LIMIT: NonZeroU64 = NonZeroU64::new(8 * 1024).unwrap();
+
+    /// Bytes the message builder publishes as they are.
+    #[derive(ruststream::Outgoing, ruststream::Serialized)]
+    struct Raw(Vec<u8>);
+
+    /// The publisher's own error inside a refused publish.
+    fn sink_error(error: PublishError<SeaFileError>) -> SeaFileError {
+        match error {
+            PublishError::Publish { source, .. } => source,
+            other => panic!("the publisher never saw the message: {other}"),
+        }
+    }
 
     /// What one publish appends: its number, so the file can be checked message by message.
     fn body(n: usize) -> Vec<u8> {
@@ -1032,12 +1043,12 @@ mod tests {
                 let publisher = &publishers[n % brokers];
                 async move {
                     let bytes = body(n);
-                    let publish =
-                        publisher.publish(OutgoingMessage::new("orders", &bytes[..]), None);
-                    let result = timeout(STEP, publish).await.unwrap_or_else(|_| {
+                    let raw = Raw(bytes);
+                    let publish = publisher.message(&raw).to("orders").publish();
+                    let Ok(result) = timeout(STEP, publish).await else {
                         panic!("publish {n} never returned ({concurrent} at a time)")
-                    });
-                    (n, result.map_err(PublishMessageError::into_error))
+                    };
+                    (n, result.map_err(sink_error))
                 }
             }))
             .await;
@@ -1087,11 +1098,12 @@ mod tests {
             let publisher = broker.publisher();
             let size = || std::fs::metadata(&path).expect("the file is there").len();
             let publish = async |bytes: &[u8]| {
-                let publish = publisher.publish(OutgoingMessage::new("orders", bytes), None);
+                let raw = Raw(bytes.to_vec());
+                let publish = publisher.message(&raw).to("orders").publish();
                 timeout(STEP, publish)
                     .await
                     .expect("the publish returns")
-                    .map_err(PublishMessageError::into_error)
+                    .map_err(sink_error)
             };
 
             publish(&body(0)).await.expect("the first message fits");
@@ -1144,7 +1156,9 @@ mod tests {
             for n in 0..4 {
                 broker
                     .publisher()
-                    .publish(OutgoingMessage::new("orders", &body(n)[..]), None)
+                    .message(&Raw(body(n)))
+                    .to("orders")
+                    .publish()
                     .await
                     .expect("an uncapped file takes the message");
             }

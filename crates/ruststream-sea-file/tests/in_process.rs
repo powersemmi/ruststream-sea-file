@@ -7,14 +7,17 @@
 
 #![cfg(feature = "testing")]
 
+use crate::common;
+use crate::common::Raw;
+use ruststream::runtime::PublishExt as _;
 use std::pin::pin;
 use std::time::Duration;
 
 use futures::{FutureExt, StreamExt};
 use ruststream::testing::InProcess;
 use ruststream::{
-    ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Positioned, Publisher, Seekable,
-    Seeker, Subscribe, Subscriber,
+    ConnectedBroker, HeaderMap, IncomingMessage, Positioned, Seekable, Seeker, Subscribe,
+    Subscriber,
 };
 use ruststream_sea_file::{
     FileBroker, FilePosition, FileStream, SEQUENCE_HEADER, SeaFileError, StdioBroker,
@@ -39,10 +42,12 @@ async fn a_stream_key_the_file_refuses_is_refused_in_process() {
         .expect("connects");
     let published = connected
         .publisher()
-        .publish(OutgoingMessage::new(REFUSED_KEY, b"{}".as_slice()), None)
+        .message(&Raw(b"{}".to_vec()))
+        .to(REFUSED_KEY)
+        .publish()
         .await
-        .expect_err("the file takes no such stream key")
-        .into_error();
+        .map_err(common::sink_error)
+        .expect_err("the file takes no such stream key");
     assert!(
         matches!(published, SeaFileError::Invalid(ref why) if why.contains(REFUSED_KEY)),
         "got {published:?}",
@@ -66,10 +71,12 @@ async fn a_stream_key_a_pipe_refuses_is_refused_in_process() {
         .expect("connects");
     let published = connected
         .publisher()
-        .publish(OutgoingMessage::new(REFUSED_KEY, b"{}".as_slice()), None)
+        .message(&Raw(b"{}".to_vec()))
+        .to(REFUSED_KEY)
+        .publish()
         .await
-        .expect_err("a line takes no such stream key")
-        .into_error();
+        .map_err(common::sink_error)
+        .expect_err("a line takes no such stream key");
     assert!(
         matches!(published, SeaFileError::Invalid(_)),
         "got {published:?}"
@@ -95,10 +102,12 @@ async fn an_empty_line_is_refused_in_process() {
         .expect("connects");
     let refused = connected
         .publisher()
-        .publish(OutgoingMessage::new("lines", b"".as_slice()), None)
+        .message(&Raw(b"".to_vec()))
+        .to("lines")
+        .publish()
         .await
-        .expect_err("an empty message must not be transmitted")
-        .into_error();
+        .map_err(common::sink_error)
+        .expect_err("an empty message must not be transmitted");
     assert!(
         matches!(refused, SeaFileError::Invalid(ref why) if why.contains("empty")),
         "got {refused:?}",
@@ -131,7 +140,9 @@ async fn a_replay_completes_at_the_end_of_the_file_in_process() {
     let publisher = connected.publisher();
     for body in [b"one".as_slice(), b"two".as_slice()] {
         publisher
-            .publish(OutgoingMessage::new("orders", body), None)
+            .message(&Raw(body.to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish");
     }
@@ -170,7 +181,9 @@ async fn a_seek_after_a_replay_ended_replays_again_in_process() {
     let publisher = connected.publisher();
     for body in [b"one".as_slice(), b"two".as_slice()] {
         publisher
-            .publish(OutgoingMessage::new("orders", body), None)
+            .message(&Raw(body.to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish");
     }
@@ -218,7 +231,9 @@ async fn a_refused_seek_leaves_a_replay_where_it_was_in_process() {
     let publisher = connected.publisher();
     for body in [b"one".as_slice(), b"two".as_slice()] {
         publisher
-            .publish(OutgoingMessage::new("orders", body), None)
+            .message(&Raw(body.to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish");
     }
@@ -269,7 +284,9 @@ async fn a_seek_after_the_end_of_stream_mark_is_refused_in_process() {
     let seeker = tail.seeker();
     connected
         .publisher()
-        .publish(OutgoingMessage::new("orders", b"one".as_slice()), None)
+        .message(&Raw(b"one".to_vec()))
+        .to("orders")
+        .publish()
         .await
         .expect("publish");
     connected.shutdown().await.expect("shutdown");
@@ -342,7 +359,9 @@ async fn a_stdio_shutdown_ends_its_subscriptions_in_process() {
         .expect("subscription opens");
     connected
         .publisher()
-        .publish(OutgoingMessage::new("lines", b"last".as_slice()), None)
+        .message(&Raw(b"last".to_vec()))
+        .to("lines")
+        .publish()
         .await
         .expect("publish succeeds");
     connected.shutdown().await.expect("shutdown");
@@ -371,7 +390,9 @@ async fn each_transport_numbers_its_messages_as_its_client_does() {
         .expect("connects");
     let mut from_file = file.subscribe("orders").await.expect("opens");
     file.publisher()
-        .publish(OutgoingMessage::new("orders", b"{}".as_slice()), None)
+        .message(&Raw(b"{}".to_vec()))
+        .to("orders")
+        .publish()
         .await
         .expect("publish");
     let filed = pin!(from_file.stream())
@@ -388,7 +409,9 @@ async fn each_transport_numbers_its_messages_as_its_client_does() {
         .expect("connects");
     let mut from_pipe = pipe.subscribe("orders").await.expect("opens");
     pipe.publisher()
-        .publish(OutgoingMessage::new("orders", b"{}".as_slice()), None)
+        .message(&Raw(b"{}".to_vec()))
+        .to("orders")
+        .publish()
         .await
         .expect("publish");
     let piped = pin!(from_pipe.stream())
@@ -415,10 +438,10 @@ async fn a_header_crosses_the_envelope_the_file_writes() {
     headers.insert("x-tenant", "  acme  ");
     connected
         .publisher()
-        .publish(
-            OutgoingMessage::new("orders", b"{}".as_slice()).with_headers(headers),
-            None,
-        )
+        .message(&Raw(b"{}".to_vec()))
+        .to("orders")
+        .with_headers(headers)
+        .publish()
         .await
         .expect("publish");
     let delivered = pin!(subscriber.stream())

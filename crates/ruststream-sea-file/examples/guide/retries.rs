@@ -85,9 +85,9 @@ async fn review(order: &Order, ctx: &mut Context<'_>) -> HandlerOutcome {
 // --8<-- [end:dead_letters]
 
 // --8<-- [start:app]
-fn shipping(file: FileBroker) -> impl App<State = Clients> {
+fn shipping(file: FileBroker, clients: Clients) -> impl App<State = Clients> {
     RustStream::new(AppInfo::new("shipping", "0.1.0"))
-        .on_startup(async move |()| Ok::<_, Infallible>(Clients::default()))
+        .on_startup(async move |()| Ok::<_, Infallible>(clients))
         .with_broker(file, |b| {
             b
                 // Three deliveries of one order, the first included; then the dead-letter key.
@@ -99,7 +99,10 @@ fn shipping(file: FileBroker) -> impl App<State = Clients> {
 }
 
 fn app() -> impl App<State = Clients> {
-    shipping(FileBroker::new("/var/lib/shop/orders.ss"))
+    shipping(
+        FileBroker::new("/var/lib/shop/orders.ss"),
+        Clients::default(),
+    )
 }
 
 fn main() -> ExitCode {
@@ -125,7 +128,8 @@ mod tests {
         let clients = Clients {
             payments: Arc::clone(&payments),
         };
-        let tb = TestApp::with_state(app(), |_| clients).await?;
+        let file = FileBroker::new("/var/lib/shop/orders.ss");
+        let tb = TestApp::start(shipping(file, clients)).await?;
 
         tb.broker::<FileBroker>()
             .message(&Order { id: 1 })
@@ -193,7 +197,7 @@ mod tests {
         let path = env::temp_dir().join(format!("guide-retries-{}.ss", process::id()));
         let path = path.to_string_lossy().into_owned();
 
-        let tb = TestApp::start_live(shipping(FileBroker::new(&path))).await?;
+        let tb = TestApp::start_live(shipping(FileBroker::new(&path), Clients::default())).await?;
         an_unpaid_order_goes_to_the_dead_letters(tb).await?;
         fs::remove_file(&path)?;
         Ok(())

@@ -9,7 +9,21 @@
 use std::future::Future;
 use std::sync::LazyLock;
 
+use ruststream::runtime::PublishError;
+use ruststream::{Outgoing, Serialized};
 use tokio::runtime::Runtime;
+
+/// Bytes the message builder publishes as they are, under the name the call gives.
+#[derive(Outgoing, Serialized)]
+pub(crate) struct Raw(pub(crate) Vec<u8>);
+
+/// The publisher's own error inside a refused publish.
+pub(crate) fn sink_error<E>(error: PublishError<E>) -> E {
+    match error {
+        PublishError::Publish { source, .. } => source,
+        _ => panic!("the publisher never saw the message"),
+    }
+}
 
 static RT: LazyLock<Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()

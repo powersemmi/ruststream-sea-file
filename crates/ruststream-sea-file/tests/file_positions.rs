@@ -11,14 +11,15 @@
 //! process-wide and outlives no per-test runtime.
 
 use crate::common;
+use crate::common::Raw;
+use ruststream::runtime::PublishExt as _;
 
 use std::pin::pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Positioned, Publisher, Seekable,
-    Seeker, Subscriber,
+    Broker, ConnectedBroker, IncomingMessage, Positioned, Seekable, Seeker, Subscriber,
 };
 use ruststream_sea_file::{FileBroker, FilePosition, FileStream, FileSubscriber, SeaFileError};
 
@@ -33,7 +34,9 @@ async fn record(path: &str, stream: &str, payloads: impl IntoIterator<Item = u8>
     let publisher = connected.publisher();
     for payload in payloads {
         publisher
-            .publish(OutgoingMessage::new(stream, [payload].as_slice()), None)
+            .message(&Raw([payload].to_vec()))
+            .to(stream)
+            .publish()
             .await
             .expect("publish succeeds");
     }
@@ -214,7 +217,9 @@ fn the_end_position_leaves_the_retained_file_behind() {
             .await
             .expect("seeking to the tip succeeds");
         publisher
-            .publish(OutgoingMessage::new("orders", [9u8].as_slice()), None)
+            .message(&Raw([9u8].to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish succeeds");
 
@@ -345,7 +350,9 @@ fn a_timestamp_outside_the_representable_range_is_refused() {
 
         // The subscription is still the live one it was, so a publish still reaches it.
         publisher
-            .publish(OutgoingMessage::new("orders", [9u8].as_slice()), None)
+            .message(&Raw([9u8].to_vec()))
+            .to("orders")
+            .publish()
             .await
             .expect("publish succeeds");
         assert_eq!(next_payload(&mut stream, "after a refused seek").await.0, 9);
